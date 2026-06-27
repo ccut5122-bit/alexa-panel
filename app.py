@@ -269,8 +269,10 @@ def bot_worker():
                     elif 'message' in update: handle_msg(update['message'])
         except: time.sleep(5)
 
+# Start bot in background thread (runs even when gunicorn imports this module)
+t=threading.Thread(target=bot_worker,daemon=True)
+t.start()
+
 if __name__=='__main__':
-    t=threading.Thread(target=bot_worker,daemon=True)
-    t.start()
     port=int(os.environ.get('PORT',8080))
     app.run(host='0.0.0.0',port=port)
