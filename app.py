@@ -1,5 +1,5 @@
-import os,json,time,base64,hashlib,secrets,logging,urllib.request,urllib.error,sys,threading,glob
-from flask import Flask, send_from_directory
+import os,json,time,base64,hashlib,logging,urllib.request,urllib.parse
+from flask import Flask, request, send_from_directory
 
 logging.basicConfig(format='%(asctime)s - %(message)s',level=logging.INFO)
 log=logging.getLogger('app')
@@ -7,20 +7,14 @@ log=logging.getLogger('app')
 app = Flask(__name__, static_folder=None)
 PANEL_DIR = os.path.join(os.path.dirname(__file__), 'panel')
 
-@app.route('/')
-def serve_index():
-    return send_from_directory(PANEL_DIR, 'index.html')
-
-@app.route('/<path:path>')
-def serve_static(path):
-    return send_from_directory(PANEL_DIR, path)
-
-# --- Bot code (same as bot.py, but runs in thread) ---
 BOT_TOKEN='8827841865:AAGg0rR58yLvsN32Ach7vHq0t6y6Mw9dVv0'
 MAIN_ADMIN=8295208785
 FIREBASE_URL='https://sb-rex-11-default-rtdb.asia-southeast1.firebasedatabase.app'
 ENC_KEY='laguna@2026#asia!protect'
 API_BASE=f'https://api.telegram.org/bot{BOT_TOKEN}'
+WEBHOOK_PATH='/webhook'
+
+user_state={}
 
 def tg_call(method,data=None):
     url=f'{API_BASE}/{method}'
@@ -32,7 +26,9 @@ def tg_call(method,data=None):
     try:
         r=urllib.request.urlopen(req,timeout=30)
         return json.loads(r.read())
-    except: return None
+    except Exception as e:
+        log.error(f'TG error: {e}')
+        return None
 
 def tg_send(chat_id,text,parse_mode='',reply_markup=None):
     d={'chat_id':chat_id,'text':text}
@@ -93,8 +89,6 @@ def main_menu_keyboard(is_main):
         kb.append(row(btn('👤 My ID','myid')))
     return {'inline_keyboard':kb}
 
-user_state={}
-
 def cmd_start(chat_id,uid):
     if not is_admin(uid):
         tg_send(chat_id,'⛔ *ACCESS DENIED*',parse_mode='Markdown'); return
@@ -148,15 +142,13 @@ def handle_callback(cb):
         tg_call('answerCallbackQuery',{'callback_query_id':cb_id,'text':'Cancelled'})
         cmd_start(chat_id,uid)
     elif data=='setpass':
-        tg_call('answerCallbackQuery',{'callback_query_id':cb_id})
-        tg_delete(chat_id,msg_id)
+        tg_call('answerCallbackQuery',{'callback_query_id':cb_id});tg_delete(chat_id,msg_id)
         if not is_admin(uid):return
         user_state[uid]={'action':'awaiting_pass','is_main':uid==MAIN_ADMIN}
         tg_send(chat_id,'🔑 *Set Password*\n\nEnter password (4-20 chars):',parse_mode='Markdown',
             reply_markup={'inline_keyboard':[[btn('❌ Cancel','cancel')]]})
     elif data=='delpass':
-        tg_call('answerCallbackQuery',{'callback_query_id':cb_id})
-        tg_delete(chat_id,msg_id)
+        tg_call('answerCallbackQuery',{'callback_query_id':cb_id});tg_delete(chat_id,msg_id)
         if uid!=MAIN_ADMIN:return
         user_state[uid]={'action':'awaiting_delpass'}
         tg_send(chat_id,'🗑 *Delete Password*\n\nEnter password to delete:',parse_mode='Markdown',
@@ -245,33 +237,47 @@ def handle_msg(msg):
     elif cmd in ('/admins','/adminlist') and uid==MAIN_ADMIN:cmd_listadmins(chat_id,uid)
     elif cmd=='/myid':tg_send(chat_id,f'👤 Your ID: `{uid}`',parse_mode='Markdown')
 
-def bot_worker():
-    log.info('Bot worker started')
-    tg_call('setMyCommands',{'commands':json.dumps([
-        {'command':'start','description':'🏠 Menu'},
-        {'command':'setpass','description':'🔑 Set password'},
-        {'command':'delpass','description':'🗑 Delete password'},
-        {'command':'passwords','description':'📋 List passwords'},
-        {'command':'addadmin','description':'➕ Add sub-admin'},
-        {'command':'rmadmin','description':'❌ Remove sub-admin'},
-        {'command':'admins','description':'👥 List admins'},
-        {'command':'myid','description':'👤 My ID'},
-    ])})
-    offset=0
-    while True:
-        try:
-            r=urllib.request.urlopen(f'{API_BASE}/getUpdates?timeout=30&offset={offset}',timeout=35)
-            data=json.loads(r.read())
-            if data.get('ok') and data.get('result'):
-                for update in data['result']:
-                    offset=update['update_id']+1
-                    if 'callback_query' in update: handle_callback(update['callback_query'])
-                    elif 'message' in update: handle_msg(update['message'])
-        except: time.sleep(5)
+@app.route('/')
+def serve_index():
+    return send_from_directory(PANEL_DIR, 'index.html')
 
-# Start bot in background thread (runs even when gunicorn imports this module)
-t=threading.Thread(target=bot_worker,daemon=True)
-t.start()
+@app.route('/<path:path>')
+def serve_static(path):
+    return send_from_directory(PANEL_DIR, path)
+
+@app.route('/health')
+def health():
+    return 'ok', 200
+
+@app.route(WEBHOOK_PATH, methods=['POST'])
+def webhook():
+    try:
+        update=request.get_json(force=True)
+        if 'callback_query' in update:
+            handle_callback(update['callback_query'])
+        elif 'message' in update:
+            handle_msg(update['message'])
+        return 'ok', 200
+    except Exception as e:
+        log.error(f'Webhook error: {e}')
+        return 'error', 500
+
+def set_webhook():
+    base_url = os.environ.get('RENDER_EXTERNAL_URL', '')
+    if not base_url:
+        log.error('RENDER_EXTERNAL_URL not set - cannot set webhook')
+        return
+    webhook_url = base_url.rstrip('/') + WEBHOOK_PATH
+    # Delete old webhook first
+    tg_call('deleteWebhook')
+    r = tg_call('setWebhook', {'url': webhook_url, 'allowed_updates': json.dumps(['message', 'callback_query'])})
+    if r and r.get('ok'):
+        log.info(f'Webhook set to {webhook_url}')
+    else:
+        log.error(f'Failed to set webhook: {r}')
+
+# Set webhook on import (gunicorn loads this once)
+set_webhook()
 
 if __name__=='__main__':
     port=int(os.environ.get('PORT',8080))
